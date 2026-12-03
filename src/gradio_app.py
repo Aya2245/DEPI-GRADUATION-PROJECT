@@ -4,8 +4,11 @@ from __future__ import annotations
 import gradio as gr
 
 from .conversation import ConversationManager
+from .feature_engineering import load_stack
 
 
+# The Gradio server is a separate process from FastAPI in local runs.
+load_stack()
 manager = ConversationManager()
 
 

@@ -1,8 +1,8 @@
-"""Transparent market-summary tools for the supplied Iter 15 deliverables.
+"""Transparent price and recommendation tools for the Iter 15 deliverables.
 
-The CatBoost binary needs two absent stack artifacts and the original feature
-builder. Until those are supplied, estimates intentionally use the documented
-OOF market summary instead of fabricated values for missing model features.
+Pricing runs the saved CatBoost + Ridge + hierarchical stack on a customer-level
+approximation, with explicit disclosure that the original listing feature
+builder and raw ad context are unavailable. Recommendation remains model-level.
 """
 from __future__ import annotations
 
@@ -42,6 +42,7 @@ def _normalize(value: object) -> str:
     }
     for source, target in aliases.items():
         text = text.replace(source, target)
+    text = re.sub(r"(?<=[a-z])(?=\d)|(?<=\d)(?=[a-z])", " ", text)
     return " ".join(re.findall(r"[a-z0-9]+", text))
 
 
@@ -143,29 +144,125 @@ def _model_payload(row: pd.Series) -> dict:
 
 def pricing_readiness() -> dict:
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
-    required = [config.get("hierarchical_maps"), config.get("ridge_stack"), config.get("phone_specs_reference")]
+    required = [config.get("catboost_model"), config.get("hierarchical_maps"), config.get("ridge_stack"),
+                config.get("phone_specs_clean"), config.get("phone_specs_reference")]
     missing = [item for item in required if item and not (ROOT / item).is_file()]
     feature_builder = ROOT / "src" / "feature_engineering.py"
     if not feature_builder.is_file():
         missing.append("src/feature_engineering.py")
+    contract_valid = (config.get("pipeline_version") == 4 and config.get("iteration") == 15
+                      and config.get("feature_iteration") == 6 and config.get("offline_only") is True
+                      and len(config.get("feature_list", [])) == 38 and len(config.get("cat_features", [])) == 13)
     return {
         "catboost_file_present": (ROOT / config["catboost_model"]).is_file(),
-        "catboost_inference_ready": not missing,
+        "catboost_inference_ready": not missing and contract_valid,
+        "exact_iter15_parity": False,
         "missing_components": missing,
+        "config_contract_valid": contract_valid,
+        "inference_mode": "customer-level approximation; original listing feature builder/raw ad rows unavailable",
         "pipeline_version": config.get("pipeline_version"),
         "iteration": config.get("iteration"),
+        "feature_iteration": config.get("feature_iteration"),
+        "offline_only": config.get("offline_only"),
         "feature_count": len(config.get("feature_list", [])),
     }
 
 
 def _phone_specs_for(model_key: str) -> pd.Series | None:
-    if not SPECS_PATH.is_file():
-        return None
-    frame = pd.read_csv(SPECS_PATH, encoding="utf-8-sig")
-    if "canonical_model_key" not in frame.columns:
-        return None
-    matches = frame[frame["canonical_model_key"].astype(str).eq(model_key)]
-    return matches.iloc[0] if not matches.empty else None
+    for path in (ROOT / json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))["phone_specs_clean"],
+                 ROOT / json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))["phone_specs_reference"]):
+        if not path.is_file():
+            continue
+        frame = pd.read_csv(path, encoding="utf-8-sig")
+        key_col = "canonical_model_key" if "canonical_model_key" in frame else "model_key"
+        matches = frame[frame[key_col].fillna("").astype(str).map(_normalize).eq(_normalize(model_key))]
+        if not matches.empty:
+            return matches.iloc[0]
+    return None
+
+
+@lru_cache(maxsize=1)
+def _spec_tables() -> pd.DataFrame:
+    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+    merged = None
+    for path_key in ("phone_specs_reference", "phone_specs_clean"):
+        path = ROOT / config[path_key]
+        if not path.is_file():
+            continue
+        frame = pd.read_csv(path, encoding="utf-8-sig")
+        if "canonical_model_key" not in frame:
+            frame["canonical_model_key"] = frame["model_key"].astype(str)
+        frame["_norm_key"] = frame["canonical_model_key"].fillna("").astype(str).map(_normalize)
+        if merged is None:
+            merged = frame.drop_duplicates("_norm_key", keep="first").set_index("_norm_key")
+        else:
+            other = frame.drop_duplicates("_norm_key", keep="first").set_index("_norm_key")
+            merged = merged.combine_first(other)
+    return merged.reset_index() if merged is not None else pd.DataFrame()
+
+
+def _resolve_seller_model(query: str) -> dict:
+    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+    known = set(config.get("known_model_keys", []))
+    canonical = [key for key in known if "|" not in key]
+    normalized = _normalize(query)
+    exact = [key for key in canonical if _normalize(key) == normalized]
+    if not exact:
+        q_tokens = set(normalized.split())
+        if "iphone" in q_tokens: q_tokens.add("apple")
+        candidates = [key for key in canonical if set(_normalize(key).split()).issubset(q_tokens) and set(_normalize(key).split())]
+        if candidates:
+            max_len = max(len(_normalize(key).split()) for key in candidates)
+            exact = [key for key in candidates if len(_normalize(key).split()) == max_len]
+    if len(exact) == 1:
+        key = exact[0]
+        return {"canonical_key": key, "feature_key": key, "spec": _phone_specs_for(key), "tier": "exact_model"}
+
+    specs = _spec_tables()
+    if not specs.empty:
+        matches = specs[specs["_norm_key"].eq(normalized)]
+        if len(matches) == 1:
+            spec = matches.iloc[0].drop(labels=["_norm_key"], errors="ignore")
+            key = str(spec.get("canonical_model_key") or spec.get("model_key") or query)
+            if key in known:
+                return {"canonical_key": key, "feature_key": key, "spec": spec, "tier": "exact_model"}
+            brand, _, series, _ = _fallback_parts(query, spec.get("brand"))
+            choices = [f"{brand}|{series}|na|t1", f"{brand}|unknown|na|t0", "other|unknown|na|t0"]
+            feature_key = next((item for item in choices if item in known), "other|unknown|na|t0")
+            return {"canonical_key": key, "feature_key": feature_key, "spec": spec, "tier": "specs_only_hierarchical_key"}
+
+    brand, _, series, _ = _fallback_parts(query)
+    choices = [f"{brand}|{series}|na|t1", f"{brand}|unknown|na|t0", "other|unknown|na|t0"]
+    feature_key = next((item for item in choices if item in known), "other|unknown|na|t0")
+    return {"canonical_key": None, "feature_key": feature_key, "spec": None, "tier": "unseen_model_hierarchical_fallback"}
+
+
+def _fallback_parts(query: str, brand_hint: str | None = None) -> tuple[str, str, str, int]:
+    text = _normalize(query)
+    tokens = text.split()
+    aliases = {"iphone": "apple", "pixel": "google", "redmi": "xiaomi", "poco": "xiaomi"}
+    brand = _normalize_brand(str(brand_hint)) if brand_hint and str(brand_hint).strip() else ""
+    if not brand:
+        brand = aliases.get(tokens[0], tokens[0]) if tokens else "other"
+    supported = {"apple", "samsung", "xiaomi", "realme", "honor", "google", "oppo", "vivo", "huawei", "infinix", "tecno", "itel", "lenovo", "lg", "motorola", "nokia", "nothing", "oneplus", "sony", "zte"}
+    if brand not in supported: brand = "other"
+    family = "unknown"; series = "unknown"; generation = 0
+    if brand == "apple" and "iphone" in tokens:
+        series = "iphone"
+        family = "iphone"
+        generation = next((int(t) for t in tokens if t.isdigit()), 0)
+    elif brand == "samsung":
+        for stem in ("a", "s", "m", "z", "note", "f"):
+            if stem in tokens:
+                series = f"galaxy_{stem}"; family = "galaxy"
+                try: generation = int(tokens[tokens.index(stem) + 1])
+                except (ValueError, IndexError): pass
+                break
+    elif len(tokens) > 1:
+        family = tokens[1]
+        series = family
+        generation = next((int(t) for t in tokens[1:] if t.isdigit()), 0)
+    return brand, family, series, generation
 
 
 def _storage_options(spec: pd.Series | None) -> list[int]:
@@ -216,117 +313,88 @@ def estimate_phone_price(
     request: str | dict | object,
     storage_gb: int | None = None,
     condition: str | int | None = None,
-    battery_health: float | None = None,
+    battery_health: str | float | None = None,
     ram_gb: int | None = None,
+    has_box: bool | None = None,
+    has_warranty: bool | None = None,
 ) -> dict:
-    """Estimate model-level fair price from the saved OOF market summary.
-
-    CatBoost row inference is disabled until all stack artifacts and the exact
-    feature builder are restored. No condition/storage/battery adjustment is
-    invented; supplied but unsupported inputs are called out in the result.
-    """
+    """Run saved CatBoost + Ridge + target-encoding inference without market gating."""
     if isinstance(request, str):
         model_name = request
-        storage_gb = storage_gb if storage_gb is not None else _storage_from_name(model_name)
     elif isinstance(request, dict):
         model_name = request.get("model_name") or request.get("phone_model")
         storage_gb = request.get("storage_gb", storage_gb)
+        ram_gb = request.get("ram_gb", ram_gb)
         condition = request.get("condition", condition)
         battery_health = request.get("battery_health", battery_health)
-        ram_gb = request.get("ram_gb", ram_gb)
+        has_box = request.get("has_box", has_box)
+        has_warranty = request.get("has_warranty", has_warranty)
     else:
         model_name = getattr(request, "model_name", None) or getattr(request, "phone_model", None)
         storage_gb = getattr(request, "storage_gb", storage_gb)
+        ram_gb = getattr(request, "ram_gb", ram_gb)
         condition = getattr(request, "condition", condition)
         battery_health = getattr(request, "battery_health", battery_health)
-        ram_gb = getattr(request, "ram_gb", ram_gb)
-    if storage_gb is None and isinstance(model_name, str):
-        storage_gb = _storage_from_name(model_name)
+        has_box = getattr(request, "has_box", has_box)
+        has_warranty = getattr(request, "has_warranty", has_warranty)
     if not isinstance(model_name, str) or len(model_name.strip()) < 2:
         raise ValueError("model_name is required")
-    if storage_gb is not None and int(storage_gb) <= 0:
-        raise ValueError("storage_gb must be positive")
+    if storage_gb is None: storage_gb = _storage_from_name(model_name)
+    if storage_gb is not None and int(storage_gb) <= 0: raise ValueError("storage_gb must be positive")
+    if ram_gb is not None and int(ram_gb) <= 0: raise ValueError("ram_gb must be positive")
 
-    try:
-        row = resolve_model(model_name)
-    except PhoneModelNotFound as exc:
-        return {
-            "status": "needs_clarification",
-            "fair_price": None,
-            "p15": None,
-            "p85": None,
-            "confidence": {"level": "low", "score": 0.0, "basis": ["لم تتم مطابقة الموديل بمفتاح موجود في ملخص السوق"], "calibrated_probability": False},
-            "matched_model": None,
-            "suggestions": exc.suggestions[:5],
-            "source": "FINAL_FINAL/data/model_market_summary4.csv",
-            "catboost_inference_ready": pricing_readiness()["catboost_inference_ready"],
-        }
-
-    model_key = str(row["canonical_model_key"])
-    spec = _phone_specs_for(model_key)
-    options = _storage_options(spec)
-    match_status = str(row.get("spec_match_status", "unknown"))
-    listing_count = int(row["listings"])
-    if storage_gb is not None and options and int(storage_gb) not in options:
-        return {
-            "status": "needs_clarification",
-            "fair_price": None,
-            "p15": None,
-            "p85": None,
-            "currency": "EGP",
-            "confidence": {"level": "low", "score": 0.0, "basis": ["سعة التخزين المطلوبة غير موجودة في خيارات الموديل المرجعية"], "calibrated_probability": False},
-            "matched_model": model_key,
-            "storage_gb_requested": int(storage_gb),
-            "storage_options_gb": options,
-            "suggestions": options,
-            "source": "FINAL_FINAL/data/phone_specs_by_model_clean.csv",
-            "catboost_inference_ready": pricing_readiness()["catboost_inference_ready"],
-        }
-    confidence = _confidence(match_status, listing_count, options, int(storage_gb) if storage_gb is not None else None)
-
-    fair = _number(row.get("median_fair_price_oof_egp"))
-    p15 = _number(row.get("fair_price_p15_mean_egp"))
-    p85 = _number(row.get("fair_price_p85_mean_egp"))
-    if fair is None or p15 is None or p85 is None:
-        raise MarketDataError(f"No complete OOF fair price range for {model_key}")
-
-    unsupported_inputs = []
-    if storage_gb is not None:
-        unsupported_inputs.append("storage_gb: السعر ملخص على مستوى الموديل ولا يفرق بين النسخ")
-    if condition is not None:
-        unsupported_inputs.append("condition: غير مستخدمة في ملخص السعر، وأكواد الحالة بلا قاموس موثق")
-    if battery_health is not None:
-        unsupported_inputs.append("battery_health: غير مستخدمة في ملخص السعر")
-    if ram_gb is not None:
-        unsupported_inputs.append("ram_gb: السعر ملخص على مستوى الموديل ولا يفرق بين نسخ الرام")
-    return {
-        "status": "estimated",
-        "fair_price": round(fair),
-        "p15": round(p15),
-        "p85": round(p85),
-        "currency": "EGP",
-        "confidence": confidence,
-        "matched_model": model_key,
-        "match_status": match_status,
-        "storage_gb_requested": int(storage_gb) if storage_gb is not None else None,
-        "ram_gb_requested": int(ram_gb) if ram_gb is not None else None,
-        "storage_options_gb": options,
-        "condition_requested": condition,
-        "battery_health_requested": battery_health,
-        "listing_count": listing_count,
-        "median_asking_price_egp": _number(row.get("median_asking_price_egp")),
-        "range_calibrated": False,
-        "estimate_method": "model-level OOF market summary (CatBoost row inference unavailable)",
-        "catboost_inference_ready": pricing_readiness()["catboost_inference_ready"],
-        "unsupported_inputs": unsupported_inputs,
-        "specs": {
-            key: None if spec is None or pd.isna(spec.get(key)) else spec.get(key)
-            for key in ["spec_release_year", "spec_chip_tier", "spec_chip_nm", "spec_battery_mah", "spec_screen_in", "spec_hw_5g", "ram_min_gb", "ram_max_gb", "storage_min_gb", "storage_max_gb", "form_factor", "chipsets"]
-        },
-        "source": "FINAL_FINAL/data/model_market_summary4.csv",
-        "limitations": ["السعر على مستوى الموديل وليس نسخة/إعلانًا بعينه.", "P15–P85 استرشادي من ملخص OOF وغير معاير كفاصل تنبؤ لهذا الاستدعاء.", "لا يتغير السعر حسب الحالة أو البطارية أو السعة.", "الثقة مؤشر دعم بيانات ومطابقة وليست احتمالًا معايرًا."],
+    required = {
+        "storage_gb": storage_gb is not None, "ram_gb": ram_gb is not None,
+        "condition": condition is not None, "battery_health": battery_health is not None,
     }
+    missing = [key for key, present in required.items() if not present]
+    if missing:
+        return {"status": "needs_clarification", "missing_fields": missing, "fair_price": None, "p15": None, "p85": None,
+                "matched_model": None, "catboost_prediction_used": False, "exact_iter15_parity": False,
+                "inference_scope": json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")).get("inference_scope")}
 
+    resolved = _resolve_seller_model(model_name)
+    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
+    readiness = pricing_readiness()
+    if not readiness["catboost_inference_ready"]:
+        raise MarketDataError("Saved CatBoost inference stack is incomplete: " + ", ".join(readiness["missing_components"]))
+    from .feature_engineering import predict_customer_price
+    prediction = predict_customer_price(
+        model_key=resolved["canonical_key"] or model_name, model_key_feature=resolved["feature_key"],
+        model_name=model_name, spec=resolved["spec"], storage_gb=int(storage_gb), ram_gb=int(ram_gb),
+        condition=str(condition), battery_health=battery_health,
+        has_box=has_box, has_warranty=has_warranty,
+    )
+    fair, p15, p85 = (round(prediction[name]) for name in ("fair_price", "p15", "p85"))
+    spec = resolved["spec"]
+    match_status = str(spec.get("match_status", "unknown")) if spec is not None else "unseen"
+    confidence = {"level": "low", "score": 0.35 if resolved["tier"] == "exact_model" else 0.2,
+                  "basis": ["تنبؤ CatBoost فعلي على صف إدخال بائع تقريبي.",
+                            "تم استخدام Ridge وخرائط الترميز الهرمي المحفوظة.",
+                            "السجل لا يحتوي سياق الإعلان الأصلي؛ الثقة احترازية وليست احتمالًا معايرًا."],
+                  "calibrated_probability": False}
+    missing_context = prediction["feature_audit"]["missing_ad_context"]
+    return {
+        "status": "estimated", "fair_price": fair, "p15": p15, "p85": p85, "currency": "EGP",
+        "price_range_label": "نطاق سعري استرشادي", "confidence": confidence,
+        "matched_model": resolved["canonical_key"] or model_name.strip(),
+        "matched_model_key": resolved["feature_key"], "resolution_tier": resolved["tier"],
+        "match_status": match_status, "storage_gb_requested": int(storage_gb), "ram_gb_requested": int(ram_gb),
+        "condition_requested": condition, "battery_health_requested": battery_health,
+        "missing_ad_context": missing_context, "range_calibrated": False,
+        "residual_quantiles_applied": True, "estimate_method": "CatBoost Iteration 15 + saved Ridge and hierarchical maps",
+        "catboost_prediction_used": True, "catboost_inference_ready": True, "exact_iter15_parity": False,
+        "pred_log_price": prediction["pred_log_price"], "feature_audit": prediction["feature_audit"],
+        "specs": {key: (None if spec is None or pd.isna(spec.get(key)) else spec.get(key))
+                  for key in ["spec_release_year", "spec_chip_tier", "spec_chip_nm", "spec_battery_mah",
+                              "spec_screen_in", "spec_hw_5g", "ram_min_gb", "ram_max_gb",
+                              "storage_min_gb", "storage_max_gb", "form_factor", "chipsets"]},
+        "source": "inference_config4.json + saved CatBoost/Ridge/hierarchical artifacts + specs tables",
+        "inference_scope": config.get("inference_scope"),
+        "limitations": ["تم إنشاء صف تقريبي من معلومات البائع والمواصفات، وليس صف إعلان كاملًا.",
+                        "exact_iter15_parity=false لغياب feature builder الأصلي وبيانات الإعلان الخام.",
+                        "P15–P85 نطاق استرشادي ناتج من residual quantiles المحفوظة على مقياس اللوغاريتم."],
+    }
 
 def _number(value):
     return None if pd.isna(value) else float(value)

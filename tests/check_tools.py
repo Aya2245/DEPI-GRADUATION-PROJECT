@@ -13,13 +13,18 @@ def main():
     assert contract["feature_count"] == 38
     assert len(contract["categorical_features"]) == 13
     assert not contract["config_feature_order_matches_model"]
-    assert "artifacts/final_hierarchical_maps.joblib" in contract["missing_config_paths"]
+    assert contract["model_api_inference_ready"]
+    assert not contract["exact_iter15_parity"]
     summary = market_summary()
     assert len(summary) == 281
 
-    estimate = estimate_phone_price("iPhone 13")
-    assert estimate["phone_model"] == "apple iphone 13"
-    assert estimate["p15"] <= estimate["median"] <= estimate["p85"]
+    estimate = estimate_phone_price({
+        "model_name": "iPhone 13", "storage_gb": 128, "ram_gb": 4,
+        "condition": "used", "battery_health": "86%",
+    })
+    assert estimate["matched_model"] == "apple iphone 13"
+    assert estimate["catboost_prediction_used"] is True
+    assert estimate["p15"] <= estimate["fair_price"] <= estimate["p85"]
     assert estimate["range_calibrated"] is False
 
     result = recommend_phones({"budget_max_egp": 30000, "brand": "apple", "top_k": 5})
@@ -31,7 +36,7 @@ def main():
     print(json.dumps({
         "feature_count": contract["feature_count"],
         "cat_indices": contract["categorical_indices"],
-        "missing_inference_artifacts": contract["missing_config_paths"],
+        "missing_original_reference_paths": contract["missing_config_paths"],
         "model_count": len(summary),
         "estimate_example": estimate,
         "recommendation_count": result["count"],

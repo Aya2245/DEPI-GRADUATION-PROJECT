@@ -18,7 +18,7 @@ load_project_env()
 SLOT_NAMES = [
     "intent", "budget_max", "budget_min", "brand", "any_brand", "min_storage_gb",
     "unsupported_brand", "any_storage", "min_ram_gb", "any_ram", "top_k", "model_name", "storage_gb",
-    "ram_gb", "condition", "battery_health", "battery_not_applicable", "provisional_requested",
+    "ram_gb", "condition", "battery_health", "battery_not_applicable", "provisional_requested", "has_box", "has_warranty",
 ]
 EXTRACTION_SCHEMA = {
     "type": "object",
@@ -42,6 +42,8 @@ EXTRACTION_SCHEMA = {
         "battery_health": {"type": ["string", "null"]},
         "battery_not_applicable": {"type": "boolean"},
         "provisional_requested": {"type": "boolean"},
+        "has_box": {"type": ["boolean", "null"]},
+        "has_warranty": {"type": ["boolean", "null"]},
         "provided_fields": {"type": "array", "items": {"type": "string", "enum": SLOT_NAMES}},
         "unknown_fields": {"type": "array", "items": {"type": "string", "enum": SLOT_NAMES}},
     },

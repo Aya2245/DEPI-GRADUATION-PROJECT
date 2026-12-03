@@ -25,6 +25,15 @@ def feature_contract() -> dict:
     config_features = config["feature_list"]
     if len(model_features) != len(config_features) or set(model_features) != set(config_features):
         raise ValueError("CatBoost and inference config feature names differ")
+    model_cat_names = [model_features[i] for i in model.get_cat_feature_indices()]
+    if model_cat_names != config["cat_features"]:
+        raise ValueError("CatBoost categorical feature order differs from inference config")
+    required_stack = [config["catboost_model"], config["hierarchical_maps"], config["ridge_stack"], config["phone_specs_clean"], config["phone_specs_reference"]]
+    missing_stack = [path for path in required_stack if not (ROOT / path).is_file()]
+    adapter_path = ROOT / "src" / "feature_engineering.py"
+    contract_valid = (config.get("pipeline_version") == 4 and config.get("iteration") == 15
+                      and config.get("feature_iteration") == 6 and config.get("offline_only") is True)
+    prediction_ready = not missing_stack and adapter_path.is_file() and contract_valid
     return {
         "model_path": str(model_path.relative_to(ROOT)),
         "iteration": config["iteration"],
@@ -45,6 +54,9 @@ def feature_contract() -> dict:
             if key in {"catboost_model", "hierarchical_maps", "ridge_stack", "phone_specs_reference", "phone_specs_clean"}
             and not (ROOT / value).is_file()
         ],
-        "model_api_inference_ready": False,
-        "reason": "Feature builder and saved hierarchical/Ridge stack artifacts are required to reproduce all 38 inputs.",
+        "model_api_inference_ready": prediction_ready,
+        "exact_iter15_parity": False,
+        "config_contract_valid": contract_valid,
+        "missing_stack_paths": missing_stack,
+        "reason": "Saved CatBoost and stack are executable through the customer-level adapter; original listing feature builder and raw ad inputs are absent, so exact Iter 15 parity is unverified.",
     }

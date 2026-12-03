@@ -1,6 +1,7 @@
 """FastAPI endpoints for the FINAL_FINAL phone tools and chat manager."""
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
@@ -9,11 +10,20 @@ from .conversation import ConversationManager
 from .market import estimate_phone_price, load_frames
 from .ranker import recommend_phones
 from .schemas import ChatRequest, ChatTurn, EstimateToolRequest, RecommendToolRequest
+from .feature_engineering import load_stack
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Warm CatBoost + Ridge + hierarchical maps before accepting API traffic.
+    load_stack()
+    yield
 
 app = FastAPI(
     title="FINAL_FINAL Phone Assistant",
     version="1.0.0",
     description="Arabic multi-turn buying and selling assistant backed by the supplied model-level phone data.",
+    lifespan=lifespan,
 )
 
 
