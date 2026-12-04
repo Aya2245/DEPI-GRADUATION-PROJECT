@@ -60,7 +60,10 @@ class ConversationSelectionTests(unittest.TestCase):
             recommend_tool=lambda **_: [],
         )
         turn = manager.turn("عايزة أبيع Samsung A51 128GB رام 8 مستعمل والبطارية 80%")
-        self.assertEqual(turn.reply_ar, "السعر المتوقع: 12172 جنيه\nالرينج: 9178–15588 جنيه")
+        self.assertEqual(
+            turn.reply_ar,
+            "السعر التقديري للموبايل: 12172 جنيه تقريبًا\nالسعر ممكن يكون في حدود 9178 لـ 15588 جنيه.",
+        )
         self.assertFalse(turn.llm_reply_used)
 
 

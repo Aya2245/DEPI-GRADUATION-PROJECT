@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from functools import lru_cache
+import os
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 
 from .conversation import ConversationManager
-from .market import estimate_phone_price, load_frames
+from .market import estimate_phone_price, load_frames, pricing_readiness
 from .ranker import recommend_phones
 from .schemas import ChatRequest, ChatTurn, EstimateToolRequest, RecommendToolRequest
 from .feature_engineering import load_stack
@@ -24,6 +26,25 @@ app = FastAPI(
     version="1.0.0",
     description="Arabic multi-turn buying and selling assistant backed by the supplied model-level phone data.",
     lifespan=lifespan,
+)
+
+
+def _frontend_origins() -> list[str]:
+    configured = os.getenv("FRONTEND_ORIGINS", "")
+    origins = configured.split(",") if configured.strip() else [
+        "https://cairo-smartphone-price-guide-5d7994.vercel.app",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+    return list(dict.fromkeys(origin.strip().rstrip("/") for origin in origins if origin.strip()))
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_frontend_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type"],
 )
 
 
@@ -51,11 +72,14 @@ def _manager() -> ConversationManager:
 @app.get("/health")
 def health() -> dict:
     assistant = _manager()
+    pricing = pricing_readiness()
     return {
         "status": "ok",
         "llm_configured": assistant.llm is not None,
         "llm_provider": getattr(assistant.llm, "provider", None) if assistant.llm else None,
         "market_data_ready": True,
+        "pricing_ready": pricing["catboost_inference_ready"],
+        "pricing_missing_components": pricing["missing_components"],
     }
 
 
