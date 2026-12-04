@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from functools import lru_cache
+import logging
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,11 +15,18 @@ from .ranker import recommend_phones
 from .schemas import ChatRequest, ChatTurn, EstimateToolRequest, RecommendToolRequest
 from .feature_engineering import load_stack
 
+logger = logging.getLogger(__name__)
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Warm CatBoost + Ridge + hierarchical maps before accepting API traffic.
-    load_stack()
+    try:
+        load_stack()
+    except Exception:
+        # Keep the API available so health and non-pricing routes can respond;
+        # pricing requests will report the actual model-loading failure.
+        logger.exception("Could not warm the pricing model stack")
     yield
 
 app = FastAPI(
@@ -71,12 +79,13 @@ def _manager() -> ConversationManager:
 
 @app.get("/health")
 def health() -> dict:
-    assistant = _manager()
     pricing = pricing_readiness()
+    provider = os.getenv("LLM_PROVIDER", "gemini").strip().lower()
+    key_name = "GEMINI_API_KEY" if provider == "gemini" else "OPENAI_API_KEY" if provider == "openai" else ""
     return {
         "status": "ok",
-        "llm_configured": assistant.llm is not None,
-        "llm_provider": getattr(assistant.llm, "provider", None) if assistant.llm else None,
+        "llm_configured": bool(key_name and os.getenv(key_name)),
+        "llm_provider": provider if key_name and os.getenv(key_name) else None,
         "market_data_ready": True,
         "pricing_ready": pricing["catboost_inference_ready"],
         "pricing_missing_components": pricing["missing_components"],
